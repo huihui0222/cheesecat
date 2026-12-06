@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>起司跳一跳</title>
+    <style>
+        body {
+            margin: 0; padding: 0; overflow: hidden;
+            background-color: #E6E9F0; 
+            font-family: 'Arial', sans-serif;
+            touch-action: none;
+            user-select: none;
+        }
+        canvas { display: block; }
+        
+        #score {
+            position: absolute; top: 40px; left: 40px;
+            font-size: 60px; font-weight: 900;
+            color: #333; pointer-events: none;
+            letter-spacing: -2px;
+            font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
+            z-index: 10;
+        }
+
+        #game-over {
+            position: absolute; top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            background: rgba(255, 255, 255, 0.95);
+            padding: 40px 60px; border-radius: 20px;
+            text-align: center; box-shadow: 0 10px 40px rgba(0,0,0,0.08);
+            display: none; pointer-events: auto; z-index: 20;
+        }
+        #game-over h2 { margin: 0 0 10px 0; color: #333; font-size: 28px; font-weight: 900;}
+        #game-over p { color: #666; margin-bottom: 25px; font-size: 16px;}
+        #game-over button {
+            padding: 12px 36px; font-size: 18px;
+            background-color: #333; color: white;
+            border: none; border-radius: 30px;
+            cursor: pointer; font-weight: bold;
+            transition: transform 0.1s;
+        }
+        #game-over button:active { transform: scale(0.95); }
+    </style>
+</head>
+<body>
+
+    <div id="score">0</div>
+    
+    <div id="game-over">
+        <h2>游戏结束</h2>
+        <p>最终得分: <span id="final-score">0</span></p>
+        <button onclick="resetGame()">再来一次</button>
+    </div>
+    <canvas id="gameCanvas"></canvas>
+
+<script>
+    // ================= 音效系统 =================
+    let audioCtx = null;
+    let chargeOscillator = null;
+    let chargeGain = null;
+
+    function initAudio() {
+        if (!audioCtx) {
+            audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (audioCtx.state === 'suspended') {
+            audioCtx.resume();
+        }
+    }
+
+    function playTone(type, startFreq, endFreq, duration, vol) {
+        if (!audioCtx) return;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        
+        osc.type = type;
+        osc.frequency.setValueAtTime(startFreq, audioCtx.currentTime);
+        if (endFreq !== startFreq) {
+            osc.frequency.exponentialRampToValueAtTime(endFreq, audioCtx.currentTime + duration);
+        }
+        
+        gain.gain.setValueAtTime(vol, audioCtx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + duration);
+        
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+        
+        osc.start();
+        osc.stop(audioCtx.currentTime + duration);
+    }
+
+    function startChargeSound() {
+        if (!audioCtx) return;
+        chargeOscillator = audioCtx.createOscillator();
+        chargeGain = audioCtx.createGain();
+        
+        chargeOscillator.type = 'sine';
+        chargeOscillator.frequency.setValueAtTime(200, audioCtx.currentTime);
+        chargeOscillator.frequency.linearRampToValueAtTime(600, audioCtx.currentTime + 1);
+        
+        chargeGain.gain.setValueAtTime(0.05, audioCtx.currentTime);
+        
+        chargeOscillator.connect(chargeGain);
+        chargeGain.connect(audioCtx.destination);
+        chargeOscillator.start();
+    }
+
+    function stopChargeSound() {
+        if (chargeOscillator) {
+            try {
+                chargeGain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.05);
+                chargeOscillator.stop(audioCtx.currentTime + 0.05);
+            } catch(e) {}
+            chargeOscillator = null;
+        }
+    }
+
+    function playJumpSound() {
+        playTone('sine', 800, 300, 0.1, 0.1);
+    }
+
+    function playCollectSound() {
+        if (!audioCtx) return;
+        playTone('square', 880, 880, 0.08, 0.05);
+        setTimeout(() => {
+            playTone('square', 1320, 1320, 0.15, 0.05);
+        }, 80);
+    }
+
+    function playFailSound() {
+        if (!audioCtx) return;
+        playTone('sawtooth', 400, 50, 0.6, 0.1);
+    }
+    // ============================================
+
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const scoreElement = document.getElementById('score');
+    const gameOverElement = document.getElementById('game-over');
+    const finalScoreElement = document.getElementById('final-score');
+
+    let width, height;
+    function resize() {
+        width = canvas.width = window.innerWidth;
+        height = canvas.height = window.innerHeight;
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    const heroImg = new Image();
+    let imgLoaded = false;
+    heroImg.src = 'hero.png'; 
+    heroImg.onload = () => { imgLoaded = true; };
+
+    let gameState = 'ready'; 
+    let score = 0;
+    
+    const GRAVITY = 0.75; 
+    const MAX_CHARGE_TIME = 1000; 
+    
+    const hero = {
+        x: 0, y: 0, 
+        scaleX: 1, scaleY: 1, 
+        vy: 0, vx: 0, 
+        groundY: 0
+    };
+
+    const platforms = [];
+    let floatingTexts = [];
+    
+    const BLOCK_W = 130; // 稍微缩小一点方块宽度，让视野更开阔
+    const BLOCK_H = 65;  
+    const BLOCK_THICK = 50; 
+    const COLOR_TOP = '#FFFFFF'; 
+    const COLOR_SIDE_L = '#FFDF5A'; 
+    const COLOR_SIDE_R = '#FFED8C'; 
+    
+    let cameraX = 0;
+    let targetCameraX = 0;
+    let chargeStartTime = 0;
+    let isCharging = false;
+
+    function initGame() {
+        gameState = 'ready';
+        score = 0;
+        scoreElement.innerText = score;
+        gameOverElement.style.display = 'none';
+        platforms.length = 0;
+        floatingTexts.length = 0;
+
+        // 初始方块放在屏幕偏左的位置
+        const startX = width * 0.3;
+        const startY = height * 0.65;
+        platforms.push(createPlatform(startX, startY, false));
+        
+        for(let i=0; i<4; i++) generateNextPlatform();
+
+        hero.x = startX;
+        hero.groundY = startY;
+        hero.y = hero.groundY;
+        hero.scaleX = 1; hero.scaleY = 1;
+        
+        cameraX = hero.x - width * 0.3;
+        targetCameraX = cameraX;
+    }
+
+    function createPlatform(x, y, hasItem = true) {
+        let item = null;
+        if (hasItem && Math.random() < 0.6) {
+            item = Math.random() < 0.5 ? 'cake' : 'cheese';
+        }
+        return { x: x, y: y, item: item };
+    }
+
+    function generateNextPlatform() {
+        const last = platforms[platforms.length - 1];
+        
+        // 【视野优化】根据屏幕宽度动态计算安全距离
+        // 确保下一个方块的中心点在屏幕偏右侧，但绝不超出屏幕外
+        const safeMaxDistance = width * 0.65; 
+        let baseDist = 150 + Math.min(score * 1.5, 60); // 基础距离降低
+        
+        let distance = baseDist + (Math.random() - 0.5) * 80;
+        distance = Math.max(130, Math.min(distance, safeMaxDistance)); // 强制约束
+
+        const dy = (Math.random() - 0.5) * 40;     
+        
+        platforms.push(createPlatform(last.x + distance, last.y - dy));
+    }
+
+    function drawPlatform(p) {
+        const screenX = p.x - cameraX;
+        const screenY = p.y;
+        const hw = BLOCK_W / 2;
+        const hh = BLOCK_H / 2;
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(screenX - hw, screenY);
+        ctx.lineTo(screenX, screenY + hh);
+        ctx.lineTo(screenX + hw, screenY);
+        ctx.lineTo(screenX + hw + 50, screenY + 35);
+        ctx.lineTo(screenX + 50, screenY + hh + 35);
+        ctx.lineTo(screenX - hw, screenY + 35);
+        ctx.closePath();
+        const shadowGrd = ctx.createLinearGradient(screenX, screenY, screenX + hw, screenY + hh);
+        shadowGrd.addColorStop(0, 'rgba(160, 170, 190, 0.4)');
+        shadowGrd.addColorStop(1, 'rgba(160, 170, 190, 0)');
+        ctx.fillStyle = shadowGrd;
+        ctx.fill();
+        ctx.restore();
+
+        ctx.beginPath(); ctx.moveTo(screenX - hw, screenY); ctx.lineTo(screenX, screenY + hh); ctx.lineTo(screenX, screenY + hh + BLOCK_THICK); ctx.lineTo(screenX - hw, screenY + BLOCK_THICK); ctx.closePath(); ctx.fillStyle = COLOR_SIDE_L; ctx.fill();
+        ctx.beginPath(); ctx.moveTo(screenX + hw, screenY); ctx.lineTo(screenX, screenY + hh); ctx.lineTo(screenX, screenY + hh + BLOCK_THICK); ctx.lineTo(screenX + hw, screenY + BLOCK_THICK); ctx.closePath(); ctx.fillStyle = COLOR_SIDE_R; ctx.fill();
+        ctx.beginPath(); ctx.moveTo(screenX, screenY - hh); ctx.lineTo(screenX + hw, screenY); ctx.lineTo(screenX, screenY + hh); ctx.lineTo(screenX - hw, screenY); ctx.closePath(); ctx.fillStyle = COLOR_TOP; ctx.fill();
+
+        if (p.item) {
+            const time = Date.now() / 400;
+            const floatY = Math.sin(time) * 2; 
+            if (p.item === 'cake') {
+                drawCake(screenX, screenY - 10 + floatY);
+            } else if (p.item === 'cheese') {
+                drawCheese(screenX, screenY - 10 + floatY);
+            }
+        }
+    }
+
+    function drawCheese(x, y) {
+        ctx.save(); 
+        ctx.translate(x, y);
+        ctx.beginPath(); ctx.ellipse(0, 12, 18, 7, 0, 0, Math.PI * 2); ctx.fillStyle = 'rgba(0,0,0,0.08)'; ctx.fill();
+        ctx.fillStyle = '#F0B000'; ctx.beginPath(); ctx.moveTo(-18, 5); ctx.lineTo(18, 5); ctx.lineTo(18, 10); ctx.lineTo(-18, 10); ctx.closePath(); ctx.fill();
+        ctx.fillStyle = '#FFD700'; ctx.beginPath(); ctx.moveTo(-18, 5); ctx.lineTo(18, 5); ctx.lineTo(18, -8); ctx.lineTo(-5, -12); ctx.lineTo(-18, -3); ctx.closePath(); ctx.fill();
+        ctx.fillStyle = '#E6A800'; ctx.beginPath(); ctx.arc(-9, 0, 4, 0, Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.arc(8, -3, 3, 0, Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.arc(3, 2, 2, 0, Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.arc(12, 1, 1.5, 0, Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.arc(-13, -4, 1.5, 0, Math.PI*2); ctx.fill();
+        ctx.strokeStyle = 'rgba(0,0,0,0.15)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(-9, 0, 4, Math.PI, Math.PI*2); ctx.stroke(); ctx.beginPath(); ctx.arc(8, -3, 3, 0, Math.PI); ctx.stroke();
+        ctx.fillStyle = 'rgba(255,255,255,0.6)'; ctx.beginPath(); ctx.ellipse(-12, -6, 3, 1.5, -0.5, 0, Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.ellipse(10, -7, 2, 1, 0.5, 0, Math.PI*2); ctx.fill();
+        ctx.restore();
+    }
+
+    function drawCake(x, y) {
+        ctx.save(); ctx.translate(x, y);
+        ctx.beginPath(); ctx.ellipse(0, 15, 20, 8, 0, 0, Math.PI * 2); ctx.fillStyle = 'rgba(0,0,0,0.08)'; ctx.fill();
+        ctx.fillStyle = '#A0522D'; ctx.beginPath(); ctx.moveTo(-18, 15); ctx.lineTo(18, 15); ctx.lineTo(14, 0); ctx.lineTo(-14, 0); ctx.closePath(); ctx.fill();
+        ctx.fillStyle = '#FFF8F0'; ctx.beginPath(); ctx.moveTo(-14, 0); ctx.quadraticCurveTo(-10, -5, 0, -3); ctx.quadraticCurveTo(10, -5, 14, 0); ctx.fill();
+        ctx.fillStyle = '#FFB6C1'; ctx.beginPath(); ctx.ellipse(0, -5, 14, 8, 0, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#FFC0CB'; ctx.beginPath(); ctx.ellipse(-3, -8, 10, 6, -0.2, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#FFD1DC'; ctx.beginPath(); ctx.ellipse(3, -12, 7, 5, 0.2, 0, Math.PI * 2); ctx.fill();
+        ctx.fillStyle = '#FF3B3B'; ctx.beginPath(); ctx.moveTo(-6, -14); ctx.quadraticCurveTo(0, -28, 6, -14); ctx.quadraticCurveTo(0, -12, -6, -14); ctx.fill();
+        ctx.fillStyle = '#32CD32'; ctx.beginPath(); ctx.moveTo(-3, -16); ctx.lineTo(0, -19); ctx.lineTo(3, -16); ctx.lineTo(0, -15); ctx.closePath(); ctx.fill();
+        ctx.restore();
+    }
+
+    function drawHero() {
+        const screenX = hero.x - cameraX;
+        const screenY = hero.y;
+
+        if (gameState !== 'jumping') {
+            const shadowGrd = ctx.createRadialGradient(screenX, screenY, 0, screenX, screenY, 40);
+            shadowGrd.addColorStop(0, 'rgba(0,0,0,0.15)');
+            shadowGrd.addColorStop(1, 'rgba(0,0,0,0)');
+            ctx.beginPath(); ctx.ellipse(screenX, screenY, 45, 20, 0, 0, Math.PI * 2); ctx.fillStyle = shadowGrd; ctx.fill();
+        } else {
+            const heightAboveGround = Math.max(0, hero.groundY - hero.y);
+            const shadowScale = Math.max(0.3, 1 - heightAboveGround / 400);
+            ctx.beginPath(); ctx.ellipse(screenX, hero.groundY, 40 * shadowScale, 15 * shadowScale, 0, 0, Math.PI * 2); ctx.fillStyle = `rgba(0,0,0,${0.15 * shadowScale})`; ctx.fill();
+        }
+
+        ctx.save();
+        ctx.translate(screenX, screenY);
+        ctx.scale(hero.scaleX, hero.scaleY);
+        
+        if (imgLoaded) {
+            ctx.drawImage(heroImg, -140 / 2, -140 + 20, 140, 140);
+        } else {
+            ctx.beginPath(); ctx.arc(0, -30, 30, 0, Math.PI * 2); ctx.fillStyle = '#FFB6C1'; ctx.fill();
+        }
+        ctx.restore();
+    }
+
+    function createFloatingText(x, y, text, color) {
+        floatingTexts.push({ x: x, y: y, text: text, color: color, life: 1 });
+    }
+
+    function updateParticles() {
+        for (let i = floatingTexts.length - 1; i >= 0; i--) {
+            let t = floatingTexts[i];
+            t.y -= 1.5; t.life -= 0.02;
+            if (t.life <= 0) floatingTexts.splice(i, 1);
+        }
+    }
+
+    function drawParticles() {
+        floatingTexts.forEach(t => {
+            ctx.globalAlpha = t.life; ctx.fillStyle = t.color; ctx.font = 'bold 28px Arial'; ctx.textAlign = 'center';
+            ctx.fillText(t.text, t.x - cameraX, t.y);
+        });
+        ctx.globalAlpha = 1;
+    }
+
+    function gameLoop(timestamp) {
+        update(timestamp);
+        ctx.clearRect(0, 0, width, height);
+
+        platforms.forEach(p => {
+            if (p.x - cameraX > -300 && p.x - cameraX < width + 300) {
+                drawPlatform(p);
+            }
+        });
+
+        drawHero();
+        drawParticles();
+        requestAnimationFrame(gameLoop);
+    }
+
+    function update(timestamp) {
+        // 【核心修复】主角永远在屏幕宽度 30% 的位置，右侧留出大半个屏幕看路
+        if (gameState !== 'jumping') {
+            targetCameraX = hero.x - width * 0.3;
+        } else {
+            targetCameraX = hero.x - width * 0.3;
+        }
+        cameraX += (targetCameraX - cameraX) * 0.1;
+
+        if (gameState === 'playing' && isCharging) {
+            let chargeTime = Math.min(timestamp - chargeStartTime, MAX_CHARGE_TIME);
+            let progress = chargeTime / MAX_CHARGE_TIME;
+            hero.scaleX = 1 + progress * 0.35;
+            hero.scaleY = 1 - progress * 0.35;
+        }
+
+        if (gameState === 'jumping') {
+            hero.x += hero.vx;
+            hero.y += hero.vy;
+            hero.vy += GRAVITY;
+
+            if (hero.vy < -2) { hero.scaleX = 0.9; hero.scaleY = 1.1; }
+            else { hero.scaleX = 1; hero.scaleY = 1; }
+
+            if (hero.vy > 0) {
+                for (let p of platforms) {
+                    if (Math.abs(hero.x - p.x) <= (BLOCK_W / 2) - 5) {
+                        if (hero.y >= p.y && hero.y - hero.vy <= p.y + 10) {
+                            hero.y = p.y;
+                            hero.groundY = p.y;
+                            hero.vy = 0; hero.vx = 0;
+                            gameState = 'playing';
+                            checkScore(p);
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if (hero.y > height + 200) {
+                gameState = 'gameover';
+                finalScoreElement.innerText = score;
+                gameOverElement.style.display = 'block';
+                playFailSound();
+            }
+        }
+        updateParticles();
+    }
+
+    function checkScore(targetPlatform) {
+        const distX = Math.abs(hero.x - targetPlatform.x);
+        
+        if (distX < 30) {
+            score += 2;
+            createFloatingText(hero.x, hero.y - 80, "+2", "#333");
+            
+            if (targetPlatform.item) {
+                score += 5;
+                targetPlatform.item = null; 
+                createFloatingText(hero.x, hero.y - 120, "美味 +5", "#E94E77");
+                playCollectSound();
+            }
+        } else {
+            score += 1;
+            createFloatingText(hero.x, hero.y - 80, "+1", "#666");
+        }
+        
+        scoreElement.innerText = score;
+
+        if (platforms[platforms.length - 1] === targetPlatform) {
+            generateNextPlatform();
+        }
+        if (platforms.length > 5 && platforms[0] !== targetPlatform) {
+            platforms.shift();
+        }
+    }
+
+    function handlePress(e) {
+        if (e.type === 'mousedown' && e.button !== 0) return;
+        initAudio();
+
+        if (gameState === 'ready') gameState = 'playing';
+        if (gameState === 'playing') {
+            isCharging = true;
+            chargeStartTime = performance.now();
+            startChargeSound();
+        }
+    }
+
+    function handleRelease(e) {
+        if (gameState !== 'playing' || !isCharging) return;
+        isCharging = false;
+        
+        stopChargeSound();
+
+        let chargeTime = performance.now() - chargeStartTime;
+        if (chargeTime < 80) {
+            hero.scaleX = 1; hero.scaleY = 1;
+            return; 
+        }
+
+        chargeTime = Math.min(chargeTime, MAX_CHARGE_TIME);
+        let power = chargeTime / MAX_CHARGE_TIME;
+        
+        hero.scaleX = 1; hero.scaleY = 1;
+        gameState = 'jumping';
+        
+        playJumpSound();
+
+        hero.vx = 1 + power * 9.5; 
+        hero.vy = -10 - power * 5; 
+        
+        hero.groundY = hero.y; 
+    }
+
+    function resetGame() { initGame(); }
+
+    window.addEventListener('mousedown', handlePress);
+    window.addEventListener('mouseup', handleRelease);
+    window.addEventListener('touchstart', (e) => {
+        if (e.target === canvas) e.preventDefault(); 
+        handlePress(e);
+    }, { passive: false });
+    window.addEventListener('touchend', (e) => {
+        if (e.target === canvas) e.preventDefault();
+        handleRelease(e);
+    }, { passive: false });
+
+    initGame();
+    requestAnimationFrame(gameLoop);
+</script>
+</body>
+</html>
